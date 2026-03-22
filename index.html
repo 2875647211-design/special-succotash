@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>京剧脸谱：沉浸式音画交互</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; }
+        #loading-overlay { 
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%; 
+            background: #000; display: flex; flex-direction: column; 
+            align-items: center; justify-content: center; z-index: 999;
+            color: #fff; font-family: monospace; letter-spacing: 2px;
+        }
+        #progress-bar { width: 200px; height: 2px; background: #333; margin-top: 20px; }
+        #progress-fill { width: 0%; height: 100%; background: #ff0000; transition: width 0.3s; }
+        #status-text { margin-top: 15px; font-size: 12px; color: #888; }
+        #btn { 
+            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); 
+            padding: 25px 50px; font-size: 20px; z-index: 1000; cursor: pointer; 
+            background: #fff; color: #000; border: none; font-weight: bold; 
+            display: none; box-shadow: 0 0 50px rgba(255,0,0,0.4);
+        }
+        #hint { position: fixed; bottom: 20px; width: 100%; text-align: center; color: #444; font-size: 11px; z-index: 10; pointer-events: none; }
+    </style>
+</head>
+<body>
+    <div id="loading-overlay">
+        <div id="status-main">正在初始化交互艺术系统...</div>
+        <div id="progress-bar"><div id="progress-fill"></div></div>
+        <div id="status-text">正在连接服务器...</div>
+    </div>
+
+    <button id="btn">ENTER THE VOID</button>
+    <video id="input_video" style="display:none"></video>
+
+    <!-- 核心依赖 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <script>
+        let scene, camera, renderer, mask, openTex, closedTex, particles;
+        let audioCtx, music, glitchSound, filter, analyser, dataArray;
+        let isPinching = false, isGlitching = false, isStrobing = false;
+        let initialBaseScale = 1.0, gestureScaleFactor = 1.0;
+
+        function updateLoading(text, percent) {
+            document.getElementById('status-text').innerText = text;
+            if (percent !== undefined) document.getElementById('progress-fill').style.width = percent + '%';
+        }
+
+        // 1. 初始化 3D 场景
+        async function init() {
+            try {
+                scene = new THREE.Scene();
+                camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 2000);
+                camera.position.set(0, 0, 12);
+                renderer = new THREE.WebGLRenderer({ antialias: true });
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                document.body.appendChild(renderer.domElement);
+                scene.add(new THREE.AmbientLight(0xffffff, 2.5));
+
+                // 粒子背景
+                const geo = new THREE.BufferGeometry();
+                const pos = new Float32Array(3000 * 3);
+                for(let i=0; i<3000*3; i++) pos[i] = (Math.random() - 0.5) * 40;
+                geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+                particles = new THREE.Points(geo, new THREE.PointsMaterial({size: 0.05, color: 0x888888, transparent: true, opacity: 0.5}));
+                scene.add(particles);
+
+                const texLoader = new THREE.TextureLoader();
+                updateLoading("下载高清纹理...", 20);
+                openTex = await texLoader.loadAsync('open.png');
+                closedTex = await texLoader.loadAsync('closed.png');
+                openTex.flipY = false; closedTex.flipY = false;
+
+                updateLoading("正在下载 3D 脸谱 (7MB)...", 40);
+                const loader = new THREE.GLTFLoader();
+                loader.load('mask.glb', (gltf) => {
+                    mask = gltf.scene;
+                    const box = new THREE.Box3().setFromObject(mask);
+                    mask.position.sub(box.getCenter(new THREE.Vector3()));
+                    initialBaseScale = 6.5 / Math.max(box.getSize(new THREE.Vector3()).x, box.getSize(new THREE.Vector3()).y);
+                    mask.scale.set(initialBaseScale, initialBaseScale, initialBaseScale);
+                    mask.traverse(child => {
+                        if (child.isMesh) child.material = new THREE.MeshBasicMaterial({ map: openTex, side: THREE.DoubleSide });
+                    });
+                    scene.add(mask);
+                    updateLoading("模型就绪，启动 AI 手势引擎...", 80);
+                    startCamera();
+                }, (xhr) => {
+                    if (xhr.lengthComputable) {
+                        const p = 40 + (xhr.loaded / xhr.total) * 40;
+                        updateLoading(`下载 3D 资源: ${Math.round(p)}%`, p);
+                    }
+                });
+            } catch (e) { updateLoading("错误: " + e.message, 0); }
+        }
+
+        // 2. 音频激活逻辑 (核心修复)
+        async function startEverything() {
+            // A. 初始化音频上下文
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            
+            // B. 强制唤醒音频状态
+            if (audioCtx.state === 'suspended') {
+                await audioCtx.resume();
+            }
+
+            // C. 关联音频资源
+            if (!music) {
+                music = new Audio('music.mp3');
+                music.loop = true;
+                glitchSound = new Audio('glitch.wav');
+
+                const source = audioCtx.createMediaElementSource(music);
+                filter = audioCtx.createBiquadFilter();
+                filter.type = 'lowpass';
+                filter.frequency.value = 22000;
+
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 128;
+                dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+                source.connect(filter).connect(analyser).connect(audioCtx.destination);
+            }
+
+            // D. 播放
+            try {
+                await music.play();
+                console.log("音频已成功播放");
+            } catch (err) {
+                console.error("音频播放失败:", err);
+                alert("请检查 music.mp3 是否损坏或丢失");
+            }
+
+            document.getElementById('btn').style.display = 'none';
+            animate();
+        }
+
+        document.getElementById('btn').onclick = startEverything;
+
+        // 3. 手势与交互逻辑
+        function onResults(results) {
+            if (!mask) return;
+            // 双手频闪
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length === 2) {
+                const h1 = results.multiHandLandmarks[0][0], h2 = results.multiHandLandmarks[1][0];
+                isStrobing = (Math.hypot(h1.x - h2.x, h1.y - h2.y) < 0.28);
+            } else { isStrobing = false; }
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hand = results.multiHandLandmarks[0];
+                const pinch = Math.hypot(hand[4].x - hand[8].x, hand[4].y - hand[8].y);
+                if (pinch < 0.05) {
+                    isPinching = true; updateTex(closedTex);
+                    if(filter) gsap.to(filter.frequency, { value: 450, duration: 0.4 });
+                    gestureScaleFactor = 0.55;
+                } else if (pinch > 0.16) {
+                    isPinching = false; updateTex(openTex);
+                    if(filter) gsap.to(filter.frequency, { value: 22000, duration: 0.4 });
+                    gestureScaleFactor = 1.7;
+                } else {
+                    isPinching = false; updateTex(openTex);
+                    if(filter) gsap.to(filter.frequency, { value: 22000, duration: 0.4 });
+                    gestureScaleFactor = 1.0;
+                }
+                gsap.to(mask.rotation, { y: (hand[0].x - 0.5) * 2.8, duration: 0.5 });
+                if (Math.abs(hand[5].y - hand[17].y) > 0.19) triggerGlitch(true);
+                else if(!isStrobing) triggerGlitch(false);
+            }
+        }
+
+        function triggerGlitch(active) {
+            if (active && !isGlitching) {
+                isGlitching = true;
+                if (glitchSound) { glitchSound.currentTime = 0; glitchSound.play(); }
+                gsap.to(mask.position, { x: () => (Math.random()-0.5)*1.5, y: () => (Math.random()-0.5)*1.5, duration: 0.04, repeat: -1, yoyo: true });
+                mask.traverse(c => { if(c.isMesh) c.material.color.set(0xff0000); });
+            } else if (!active && isGlitching) {
+                isGlitching = false;
+                if (glitchSound) glitchSound.pause(); 
+                gsap.killTweensOf(mask.position);
+                gsap.to(mask.position, { x:0, y:0, z:0, duration: 0.1 });
+                mask.traverse(c => { if(c.isMesh) c.material.color.set(0xffffff); });
+            }
+        }
+
+        function updateTex(t) { mask.traverse(c => { if(c.isMesh) c.material.map = t; }); }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            let pulse = 0;
+            if (analyser) {
+                analyser.getByteFrequencyData(dataArray);
+                let avg = 0; for(let i=0; i<8; i++) avg += dataArray[i];
+                pulse = (avg / 2040) * 0.25;
+            }
+            if (mask) {
+                const s = initialBaseScale * (1 + pulse) * gestureScaleFactor;
+                mask.scale.set(s, s, s);
+                if (isStrobing) {
+                    const intense = Math.floor(Date.now() / 45) % 2 === 0;
+                    mask.traverse(c => { if(c.isMesh) c.material.color.set(intense ? 0xffffff : 0x111111); });
+                } else if (!isGlitching) mask.traverse(c => { if(c.isMesh) c.material.color.set(0xffffff); });
+            }
+            if (particles) {
+                const p = particles.geometry.attributes.position.array;
+                for (let i = 0; i < p.length; i += 3) {
+                    p[i+2] += 0.04 + pulse * 0.1;
+                    if (p[i+2] > 15) p[i+2] = -20;
+                }
+                particles.geometry.attributes.position.needsUpdate = true;
+            }
+            renderer.render(scene, camera);
+        }
+
+        function startCamera() {
+            const videoElement = document.getElementById('input_video');
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+            hands.onResults(onResults);
+            const cameraHelper = new Camera(videoElement, {
+                onFrame: async () => { await hands.send({image: videoElement}); },
+                width: 1280, height: 720
+            });
+            cameraHelper.start().then(() => {
+                updateLoading("系统就绪", 100);
+                setTimeout(() => {
+                    document.getElementById('loading-overlay').style.display = 'none';
+                    document.getElementById('btn').style.display = 'block';
+                }, 500);
+            });
+        }
+
+        init();
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
